@@ -1,5 +1,5 @@
 /* Juan González Arranz
- * UVash - Estructuras de Sistemas Operativos
+ * UVash - Operating System Structure
  */
 
 #include <errno.h>
