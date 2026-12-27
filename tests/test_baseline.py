@@ -173,6 +173,33 @@ class Baseline(unittest.TestCase):
     def test_missing_command(self):
         self.batch(b"./missing\n", stderr=ERROR)
 
+    def test_argument_limit(self):
+        full = b"echo" + b" x" * 255
+        self.batch(full + b"\n" + full + b" extra\necho done\n",
+                   stdout=b"x " * 254 + b"x\ndone\n", stderr=ERROR)
+
+    def test_validate_before_redirection(self):
+        self.write("keep", b"original")
+        self.batch(b"echo bad > keep & exit extra\necho bad > new &  \n"
+                   b"echo bad > keep & echo > a > b\n > new\necho done\n",
+                   stdout=b"done\n", stderr=ERROR * 4)
+        self.assertEqual((self.cwd / "keep").read_bytes(), b"original")
+        self.assertFalse((self.cwd / "new").exists())
+
+    def test_builtin_recovery(self):
+        (self.cwd / "sub").mkdir()
+        self.batch(b"cd sub extra\ncd\ncd missing\nexit extra\npwd\n",
+                   stdout=os.fsencode(self.cwd.resolve()) + b"\n", stderr=ERROR * 4)
+
+    def test_repeated_commands_and_failures(self):
+        self.batch(b"echo bad > .\n./missing\necho ok\n" * 32,
+                   stdout=b"ok\n" * 32, stderr=ERROR * 64)
+
+    def test_parallel_redirect(self):
+        os.mkfifo(self.cwd / "pipe")
+        self.batch(b"echo data > pipe & cat pipe\necho done\n",
+                   stdout=b"data\ndone\n")
+
     def test_batch_errors(self):
         self.batch(b"echo bad >\necho bad > a b\necho bad > a > b\n"
                    b"&echo bad\necho done\n", stdout=b"done\n", stderr=ERROR * 4)

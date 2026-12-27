@@ -22,9 +22,9 @@ target_compile_definitions(UVagrep PRIVATE _GNU_SOURCE)
 # glibc exposes strsep through _DEFAULT_SOURCE.
 target_compile_definitions(UVash PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
 
-option(SANITIZE_UTILITIES "Enable ASan and UBSan for the four file utilities" OFF)
+option(SANITIZE_UTILITIES "Enable ASan and UBSan for all five tools" OFF)
 if(SANITIZE_UTILITIES)
-    foreach(tool UVacat UVagrep UVazip UVaunzip)
+    foreach(tool UVacat UVagrep UVazip UVaunzip UVash)
         target_compile_options(${tool} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(${tool} PRIVATE -fsanitize=address,undefined)
     endforeach()

@@ -1,223 +1,179 @@
 /* Juan González Arranz
-/  UVash - Estructuras de Sistemas Operativos
-*/
+ * UVash - Estructuras de Sistemas Operativos
+ */
 
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/wait.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define ERROR_MSG "An error has occurred\n"
-#define MAX_ARGS 256
+#define MAX_ARGS 256 // Command name plus up to 255 arguments.
+#define SPACE " \t\n"
 
-struct processedCommand {
-	/* Node for argv + redirection of each command. Linked list.*/
-	char** argv;
-	FILE* output;
-	struct processedCommand * nextCommand;
+struct command {
+	char *argv[MAX_ARGS + 1];
+	char *output;
+	struct command *next;
 };
 
-void cleanup(struct processedCommand * line){
-	/* Frees all content of the struct, closes opened files and then frees the struct itself.*/
-	while(line){
-		free(line->argv);
-		line->argv = NULL;
-		if(line->output){
-			fclose(line->output);
-			line->output = NULL;
-		}
-		struct processedCommand * next = line->nextCommand;
+static void cleanup(struct command *line) {
+	while (line) {
+		struct command *next = line->next;
 		free(line);
 		line = next;
 	}
 }
 
-struct processedCommand * newprocessedCommand(){
-	/* Provides a default new node for the list of processed lines of commands,
-	/  with memory allocated to the argv array, and NULL file and next node pointers.
-	/  RETURN: the pointer to the new node. In case an error occours, pointer is NULL.
-	/  Supports a resasonable max of 255 args + command itself per command in the line.
-	*/
-	struct processedCommand * line = (struct processedCommand *)malloc(sizeof(struct processedCommand));
-	if (!line){
-		return(NULL);
+static char *word(char **text) {
+	char *token;
+	while ((token = strsep(text, SPACE))) {
+		if (*token)
+			return token;
 	}
-
-	line->argv = (char **)malloc(MAX_ARGS*sizeof(char*));
-	if (!line->argv){
-		return(NULL);
-	}
-
-	line->output = NULL;
-	line->nextCommand = NULL;
-	return(line);
+	return NULL;
 }
 
-int commandCreator(char* buffer, struct processedCommand * line){
-	/* INPUT: line of input, pointer to struct processedCommand, a linked list with args and redirected
-	/  output for each command in the line.
-	/  RETURN: 0 on success, in the event of an input error (e.g. two ">") then -1.
-	*/
-	int iter = 0;
-	char* commandLine;
-	while((commandLine = strsep(&buffer, "&"))){
-		if (iter){ //Do not run this the first time
-			line->nextCommand = newprocessedCommand();
-			line = line->nextCommand;
-			if (!line){
-				return(-1);
-			}
+// Tokens borrow the input buffer. The caller owns even a partially parsed list.
+static bool parse(char *buffer, struct command **tail) {
+	char *part;
+	while ((part = strsep(&buffer, "&"))) {
+		struct command *cmd = calloc(1, sizeof(*cmd));
+		if (!cmd)
+			return false;
+		*tail = cmd;
+		tail = &cmd->next;
+
+		char *args = strsep(&part, ">");
+		size_t count = 0;
+		char *arg;
+		while ((arg = word(&args))) {
+			if (count == MAX_ARGS)
+				return false;
+			cmd->argv[count++] = arg;
 		}
+		if (!count || (!strcmp(cmd->argv[0], "exit") && count != 1) ||
+		    (!strcmp(cmd->argv[0], "cd") && count != 2))
+			return false;
 
-		if(!strcmp(commandLine, "")){
-			//Empty before "&"
-			return(-1);
+		if (part) {
+			if (strchr(part, '>'))
+				return false;
+			cmd->output = word(&part);
+			if (!cmd->output || word(&part))
+				return false;
 		}
-
-		//Command + args
-		char* command = strsep(&commandLine, ">");
-		if(!strcmp(command, "")){
-			//Empty before ">"
-			return(-1);
-		}
-
-		int i = 0;
-		char* arg;
-		while ((arg = strsep(&command, " \t\n"))){
-			if (strcmp(arg, "")){
-				line->argv[i] = arg;
-				i++;
-			}
-		}
-		line->argv[i] = NULL;
-
-		//Output redirection
-		char* redirect;
-		if ((redirect = strsep(&commandLine, ">"))){
-			//A ">" symbol is detected
-			char* possibleOut = strsep(&redirect, " \t\n");
-			while(possibleOut != NULL && !strcmp(possibleOut, "")){
-				//Keep searching
-				possibleOut = strsep(&redirect, " \t\n");
-			}
-			if (!possibleOut){
-				//End was reached and no word was read
-				return(-1);
-			}
-
-			//Check no more words after ">"
-			char* extraSearch;
-			while((extraSearch = strsep(&redirect, " \t\n"))){
-				if(strcmp(extraSearch, "")){
-					//Fail if a word is detected
-					return(-1);
-				}
-			}
-
-			//Check no more ">"
-			if((extraSearch = strsep(&commandLine, ">"))){
-				return(-1);
-			}
-			line->output = fopen(possibleOut,"w+");
-			if (!line->output){
-				//Error opening file
-				return(-1);
-			}
-		}
-		iter++;
 	}
-	return(0);
+	return true;
 }
 
+static int open_output(const char *path) {
+	return open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+}
 
-int main(int argc, char* argv[]){
-	FILE* input = stdin;
+static _Noreturn void child_error(void) {
+	write(STDERR_FILENO, ERROR_MSG, sizeof(ERROR_MSG) - 1);
+	_exit(1);
+}
 
-	if (argc > 2){
-		fprintf(stderr, "%s", ERROR_MSG);
-		exit(1);
+static _Noreturn void run_child(struct command *cmd, FILE *input) {
+	if (input != stdin)
+		close(fileno(input));
+	if (cmd->output) {
+		int fd = open_output(cmd->output);
+		if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
+		    dup2(fd, STDERR_FILENO) < 0)
+			child_error();
+		if (fd != STDOUT_FILENO && fd != STDERR_FILENO)
+			close(fd);
 	}
+	execvp(cmd->argv[0], cmd->argv);
+	child_error();
+}
 
-	if(argc == 2){
-		input = fopen(argv[1],"r");
-		if (!input){
-			fprintf(stderr, "%s", ERROR_MSG);
-			exit(1);
-		}
-	}
-
-	size_t bufferInitialSize = 64;
-	char* buffer =  (char*) malloc(bufferInitialSize*sizeof(char));
-	if (!buffer){
-		fprintf(stderr, "%s", ERROR_MSG);
-		exit(1);
-	}
-
-	/*MAIN LOOP*/
-	while(1){
-		if(argc == 1) printf("UVash> ");
-
-		if (getline(&buffer, &bufferInitialSize, input) == -1){
-			fclose(input);
-			free(buffer);
-			exit(0); //Read from input and check if batch has ended or EOF
-		}else{
-			struct processedCommand * line = newprocessedCommand();
-			if (!line){
-				fprintf(stderr, "%s", ERROR_MSG);
-				exit(1);
-			}
-
-			struct processedCommand * ogLine = line; //backup for cleanup
-
-			if(commandCreator(buffer, line) == -1){
-				fprintf(stderr, "%s", ERROR_MSG);
-			}else{
-				while(line){
-					if(line->argv[0]){ //Check for no command
-						if (!strcmp(line->argv[0], "exit")){
-							//exit must have 0 args
-							if (line->argv[1] != NULL){
-								 fprintf(stderr, "%s", ERROR_MSG);
-							}
-							cleanup(ogLine);
-							fclose(input);
-							free(buffer);
-							exit(0);
-						}else if (!strcmp(line->argv[0], "cd")) {
-							//cd must have only 1 arg
-							if (!line->argv[1]){
-								fprintf(stderr, "%s", ERROR_MSG);
-							}else{
-								if(line->argv[2]){
-									fprintf(stderr, "%s", ERROR_MSG);
-								}
-								chdir(line->argv[1]);
-							}
-						}else{
-							//normal commands
-							pid_t pid = fork();
-							if(pid < 0){
-								fprintf(stderr, "%s", ERROR_MSG);
-							} else if (pid == 0){
-								if (line->output){
-									dup2(fileno(line->output), 1);
-									dup2(fileno(line->output), 2);
-								}
-								execvp(line->argv[0], line->argv);
-								//if it returns there was a problem
-								fprintf(stderr, "%s", ERROR_MSG);
-								exit(1);
-							}
-						}
-					}
-					line = line->nextCommand;
+static bool execute(struct command *cmd, FILE *input) {
+	size_t children = 0;
+	bool exiting = false;
+	for (; cmd; cmd = cmd->next) {
+		bool is_exit = !strcmp(cmd->argv[0], "exit");
+		if (is_exit || !strcmp(cmd->argv[0], "cd")) {
+			// Built-ins produce no output but still honor file creation.
+			if (cmd->output) {
+				int fd = open_output(cmd->output);
+				if (fd < 0 || close(fd) < 0) {
+					fputs(ERROR_MSG, stderr);
+					continue;
 				}
 			}
-			while(wait(NULL) > 0){/*wait*/;}
-			cleanup(ogLine);
+			if (is_exit) {
+				exiting = true;
+				break;
+			}
+			if (chdir(cmd->argv[1]) < 0)
+				fputs(ERROR_MSG, stderr);
+			continue;
 		}
+
+		pid_t pid = fork();
+		if (pid == 0)
+			run_child(cmd, input);
+		if (pid < 0)
+			fputs(ERROR_MSG, stderr);
+		else
+			++children;
 	}
+
+	while (children) {
+		if (wait(NULL) < 0) {
+			if (errno == EINTR)
+				continue;
+			fputs(ERROR_MSG, stderr);
+			break;
+		}
+		--children;
+	}
+	return exiting;
+}
+
+int main(int argc, char **argv) {
+	FILE *input = stdin;
+	if (argc > 2 || (argc == 2 && !(input = fopen(argv[1], "r")))) {
+		fputs(ERROR_MSG, stderr);
+		return 1;
+	}
+
+	char *buffer = NULL;
+	size_t capacity = 0;
+	int status = 0;
+	bool exiting = false;
+	while (!exiting) {
+		if (input == stdin) {
+			printf("UVash> ");
+			fflush(stdout);
+		}
+		ssize_t length = getline(&buffer, &capacity, input);
+		if (length < 0) {
+			if (!feof(input)) {
+				fputs(ERROR_MSG, stderr);
+				status = 1;
+			}
+			break;
+		}
+		if (strspn(buffer, SPACE) == (size_t)length)
+			continue;
+		struct command *line = NULL;
+		if (memchr(buffer, '\0', length) || !parse(buffer, &line))
+			fputs(ERROR_MSG, stderr);
+		else
+			exiting = execute(line, input);
+		cleanup(line);
+	}
+	free(buffer);
+	if (input != stdin)
+		fclose(input);
+	return status;
 }
