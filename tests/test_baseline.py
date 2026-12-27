@@ -21,16 +21,18 @@ def record(count, byte):
 class Baseline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if "UVA_BIN_DIR" in os.environ:
+            cls.bin = Path(os.environ["UVA_BIN_DIR"]).resolve()
+            return
+
         build = tempfile.TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.bin = Path(build.name)
-        for name in ("UVacat", "UVagrep", "UVazip", "UVaunzip", "UVash"):
-            folder = ROOT / "Practica2" if name == "UVash" else ROOT / "Practica1" / name
-            subprocess.run(
-                [os.getenv("CC", "cc"), "-std=gnu17", folder / f"{name}.c",
-                 "-o", cls.bin / name],
-                check=True, timeout=30,
-            )
+        subprocess.run(
+            ["cmake", "-S", ROOT, "-B", cls.bin, "-DBUILD_TESTING=OFF"],
+            check=True, timeout=30,
+        )
+        subprocess.run(["cmake", "--build", cls.bin], check=True, timeout=30)
 
     def setUp(self):
         work = tempfile.TemporaryDirectory()
