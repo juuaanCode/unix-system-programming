@@ -1,24 +1,22 @@
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
+#include "io.h"
 
-int main(int argc, char* argv[]){
-	if (argc == 1){
-		exit(0);
-	}
+int main(int argc, char **argv) {
+	unsigned char buffer[BUFSIZ];
+	for (int i = 1; i < argc; ++i) {
+		FILE *input = fopen(argv[i], "rb");
+		if (!input)
+			return fail("UVacat", "cannot open file");
 
-	char buffer[30];
-	for (int i = 1; i < argc; i++){
-		FILE* file = fopen(argv[i], "r");
-		if (file == NULL){
-			printf("UVacat: no puedo abrir fichero\n");
-			exit(1);
+		size_t n;
+		while ((n = fread(buffer, 1, sizeof buffer, input)) > 0) {
+			if (fwrite(buffer, 1, n, stdout) != n) {
+				fclose(input);
+				return fail("UVacat", "write error");
+			}
 		}
-
-		while (fgets(buffer, 30, file) != NULL){
-			printf("%s", buffer);
-		}
-		fclose(file);
+		int error = ferror(input);
+		if (fclose(input) || error)
+			return fail("UVacat", "read error");
 	}
-	return(0);
+	return finish_output("UVacat");
 }

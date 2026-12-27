@@ -46,7 +46,8 @@ class Baseline(unittest.TestCase):
         with subprocess.Popen(
             [self.bin / name, *args], cwd=self.cwd, start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={"PATH": os.defpath, "LC_ALL": "C"},
+            env={"PATH": os.defpath, "LC_ALL": "C",
+                 "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"},
         ) as process:
             try:
                 out, err = process.communicate(stdin, timeout=5)
@@ -57,7 +58,9 @@ class Baseline(unittest.TestCase):
                 raise
             self.assertEqual(process.returncode, status, err)
             self.assertEqual(err, stderr)
-            self.assertEqual(out, stdout)
+            if stdout is not None:
+                self.assertEqual(out, stdout)
+            return out
 
     def batch(self, commands, **expected):
         self.write("batch", commands)
@@ -65,20 +68,15 @@ class Baseline(unittest.TestCase):
 
     def test_no_arguments(self):
         self.check("UVacat")
-        self.check("UVagrep", stdout=b"UVagrep: searchterm [file ...]\n", status=1)
+        self.check("UVagrep", stderr=b"UVagrep: searchterm [file ...]\n", status=1)
         for name in ("UVazip", "UVaunzip"):
-            self.check(name, stdout=name.encode() + b": file1 [file2 ...]\n", status=1)
+            self.check(name, stderr=name.encode() + b": file1 [file2 ...]\n", status=1)
 
     def test_missing_files(self):
-        # Match the original diagnostics byte for byte, including missing newline.
-        for args, message in [
-            (("UVacat",), b"UVacat: no puedo abrir fichero\n"),
-            (("UVagrep", "x"), b"UVagrep: cannot open file\n"),
-            (("UVazip",), b"UVazip: cannot open file\n"),
-            (("UVaunzip",), b"UVaunzip: cannot open file"),
-        ]:
+        for args in [("UVacat",), ("UVagrep", "x"), ("UVazip",), ("UVaunzip",)]:
             with self.subTest(args=args):
-                self.check(*args, "missing", stdout=message, status=1)
+                message = args[0].encode() + b": cannot open file\n"
+                self.check(*args, "missing", stderr=message, status=1)
         self.check("UVash", "missing", stderr=ERROR, status=1)
 
     def test_cat_files(self):
@@ -110,6 +108,48 @@ class Baseline(unittest.TestCase):
         self.write("empty", b"")
         self.write("two", record(1, b"\0") + record(3, b"x"))
         self.check("UVaunzip", "one", "empty", "two", stdout=b"\xff\xff\0xxx")
+
+    def test_binary_round_trips(self):
+        for parts in [(b"",), (bytes(range(256)),), (b"x" * 20000,),
+                      (b"a\xff", b"", b"\xff\0b")]:
+            with self.subTest(lengths=list(map(len, parts))):
+                names = [str(i) for i in range(len(parts))]
+                for name, part in zip(names, parts):
+                    self.write(name, part)
+                data = b"".join(parts)
+                self.check("UVacat", *names, stdout=data)
+                encoded = self.check("UVazip", *names, stdout=None)
+                if not data:
+                    self.assertEqual(encoded, b"")
+                self.write("encoded", encoded)
+                self.check("UVaunzip", "encoded", stdout=data)
+
+    def test_grep_binary_and_many_inputs(self):
+        line = b"\0a.b\xff\n"
+        self.write("data", line)
+        self.check("UVagrep", "a.b", *(["data"] * 1100), stdout=line * 1100)
+
+    def test_invalid_records(self):
+        valid = record(1, b"x")
+        for tail in [valid[:i] for i in range(1, len(valid))] + [
+                record(0, b"a"), record(-1, b"a")]:
+            with self.subTest(tail=tail):
+                self.write("bad", valid + tail)
+                self.check("UVaunzip", "bad", stdout=b"x", status=1,
+                           stderr=b"UVaunzip: invalid RLE record\n")
+
+    def test_stream_errors(self):
+        self.write("input", record(1, b"x"))
+        for args in [("UVacat",), ("UVagrep", "x"), ("UVazip",), ("UVaunzip",)]:
+            with self.subTest(args=args):
+                name = args[0].encode()
+                self.check(*args, ".", status=1, stderr=name + b": read error\n")
+                with open("/dev/full", "wb") as full:
+                    result = subprocess.run(
+                        [self.bin / args[0], *args[1:], "input"], cwd=self.cwd,
+                        stdout=full, stderr=subprocess.PIPE, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, name + b": write error\n")
 
     def test_batch_cd_and_exit(self):
         (self.cwd / "sub").mkdir()

@@ -18,9 +18,17 @@ add_tool(UVazip zip)
 add_tool(UVaunzip unzip)
 add_tool(UVash shell)
 
-target_compile_definitions(UVagrep PRIVATE _POSIX_C_SOURCE=200809L)
+target_compile_definitions(UVagrep PRIVATE _GNU_SOURCE)
 # glibc exposes strsep through _DEFAULT_SOURCE.
 target_compile_definitions(UVash PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+
+option(SANITIZE_UTILITIES "Enable ASan and UBSan for the four file utilities" OFF)
+if(SANITIZE_UTILITIES)
+    foreach(tool UVacat UVagrep UVazip UVaunzip)
+        target_compile_options(${tool} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${tool} PRIVATE -fsanitize=address,undefined)
+    endforeach()
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
